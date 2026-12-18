@@ -3,6 +3,7 @@
 #include <WebServer.h>
 #include <LittleFS.h>
 #include <DNSServer.h>
+#include <M5Unified.h>
 
 const char *SSID = "LittleButton-Test";
 const char *PASSWORD = "button123"; // ponytail: same for every unit; give each toy its own before selling
@@ -18,6 +19,8 @@ const size_t MAX_NAME_BYTES = 160; // page allows 40 characters; emoji can be 4 
 const uint32_t RATE = 16000;
 const uint32_t MAX_SECONDS = 5;
 const size_t MAX_BYTES = 44 + RATE * 2 * MAX_SECONDS;
+const uint8_t VOLUME = 150; // 0-255. ponytail: full for testing; turn down for a baby's ears
+uint8_t *sound = nullptr;   // whole WAV lives here while playing; allocated once in PSRAM
 
 WebServer server(80);
 DNSServer dns; // answers every name with our address, so phones pop the page up on joining
@@ -307,197 +310,224 @@ fetchSaved();
 // Name is display-only (page shows it with textContent), so just trim and cap it.
 void saveName(String name)
 {
-    name.trim();
-    if (name.length() > MAX_NAME_BYTES)
-        name = name.substring(0, MAX_NAME_BYTES); // ponytail: may split a multi-byte char past 40 emoji; browser maxlength prevents that in practice
-    if (!name.length())
-        name = DEFAULT_NAME;
-    File f = LittleFS.open(NAME_FILE, "w");
-    if (!f || f.print(name) != name.length())
-        Serial.println("Could not save clip name");
-    if (f)
-        f.close();
+  name.trim();
+  if (name.length() > MAX_NAME_BYTES)
+    name = name.substring(0, MAX_NAME_BYTES); // ponytail: may split a multi-byte char past 40 emoji; browser maxlength prevents that in practice
+  if (!name.length())
+    name = DEFAULT_NAME;
+  File f = LittleFS.open(NAME_FILE, "w");
+  if (!f || f.print(name) != name.length())
+    Serial.println("Could not save clip name");
+  if (f)
+    f.close();
 }
 
 void startWifi()
 {
-    WiFi.mode(WIFI_AP);
-    if (!WiFi.softAP(SSID, PASSWORD))
-        Serial.println("Could not start Wi-Fi AP");
-    dns.start(53, "*", WiFi.softAPIP());
-    Serial.print("Button Wi-Fi on: http://");
-    Serial.println(WiFi.softAPIP());
+  WiFi.mode(WIFI_AP);
+  if (!WiFi.softAP(SSID, PASSWORD))
+    Serial.println("Could not start Wi-Fi AP");
+  dns.start(53, "*", WiFi.softAPIP());
+  Serial.print("Button Wi-Fi on: http://");
+  Serial.println(WiFi.softAPIP());
 }
 
 void stopWifi()
 {
-    dns.stop();
-    WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_OFF);
-    Serial.println("Button Wi-Fi paused");
+  dns.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_OFF);
+  Serial.println("Button Wi-Fi paused");
 }
 
 void handleFinish()
 {
-    server.send(200, "text/plain", "Bye");
-    wifiOffAt = millis() + 1500; // after the reply has gone out
+  server.send(200, "text/plain", "Bye");
+  wifiOffAt = millis() + 1500; // after the reply has gone out
 }
 
 // Phones check for internet on joining; failing makes them show a "sign in" pop-up, which
 // can't record or pick files. So pass the check: the parent opens the page with code 2 instead.
 bool answerInternetCheck()
 {
-    String uri = server.uri();
-    if (uri.endsWith("/generate_204") || uri.endsWith("/gen_204")) // Android
-    {
-        server.send(204);
-        return true;
-    }
-    if (uri.endsWith("hotspot-detect.html") || server.hostHeader() == "captive.apple.com") // iPhone
-    {
-        server.send(200, "text/html", "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>");
-        return true;
-    }
-    return false;
+  String uri = server.uri();
+  if (uri.endsWith("/generate_204") || uri.endsWith("/gen_204")) // Android
+  {
+    server.send(204);
+    return true;
+  }
+  if (uri.endsWith("hotspot-detect.html") || server.hostHeader() == "captive.apple.com") // iPhone
+  {
+    server.send(200, "text/html", "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>");
+    return true;
+  }
+  return false;
 }
 
 // Any other address goes to the page, in case someone types something else.
 void handleNotFound()
 {
-    if (answerInternetCheck())
-        return;
-    server.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/");
-    server.send(302, "text/plain", "");
+  if (answerInternetCheck())
+    return;
+  server.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/");
+  server.send(302, "text/plain", "");
 }
 
 void failUpload(const char *reason)
 {
-    uploadOK = false;
-    uploadError = reason;
-    if (incoming)
-        incoming.close();
-    LittleFS.remove(TEMP);
+  uploadOK = false;
+  uploadError = reason;
+  if (incoming)
+    incoming.close();
+  LittleFS.remove(TEMP);
 }
 
 void handleUploadChunk()
 {
-    HTTPUpload &u = server.upload();
-    switch (u.status)
+  HTTPUpload &u = server.upload();
+  switch (u.status)
+  {
+  case UPLOAD_FILE_START:
+    uploadOK = false;
+    uploadError = "Upload incomplete";
+    received = 0;
+    if (incoming)
+      incoming.close();
+    LittleFS.remove(TEMP);
+    incoming = LittleFS.open(TEMP, "w");
+    if (!incoming)
+      uploadError = "Cannot open temporary file";
+    break;
+  case UPLOAD_FILE_WRITE:
+    if (!incoming)
+      break;
+    if (u.currentSize > MAX_BYTES - received)
     {
-    case UPLOAD_FILE_START:
-        uploadOK = false;
-        uploadError = "Upload incomplete";
-        received = 0;
-        if (incoming)
-            incoming.close();
-        LittleFS.remove(TEMP);
-        incoming = LittleFS.open(TEMP, "w");
-        if (!incoming)
-            uploadError = "Cannot open temporary file";
-        break;
-    case UPLOAD_FILE_WRITE:
-        if (!incoming)
-            break;
-        if (u.currentSize > MAX_BYTES - received)
-        {
-            failUpload("Recording exceeds five-second WAV limit");
-            break;
-        }
-        if (incoming.write(u.buf, u.currentSize) != u.currentSize)
-        {
-            failUpload("Flash write failed");
-            break;
-        }
-        received += u.currentSize;
-        break;
-    case UPLOAD_FILE_END:
-        if (!incoming)
-            break;
-        incoming.close();
-        // The browser writes a canonical 44-byte PCM WAV header.
-        {
-            File check = LittleFS.open(TEMP, "r");
-            uint8_t header[44];
-            bool valid = check && received >= 46 && check.size() == received &&
-                         check.read(header, sizeof(header)) == sizeof(header) &&
-                         memcmp(header, "RIFF", 4) == 0 && memcmp(header + 8, "WAVE", 4) == 0 &&
-                         memcmp(header + 36, "data", 4) == 0;
-            if (check)
-                check.close();
-            if (!valid)
-            {
-                failUpload("Invalid WAV file");
-                break;
-            }
-        }
-        if (!LittleFS.rename(TEMP, AUDIO))
-        {
-            failUpload("Could not save recording");
-            break;
-        }
-        uploadOK = true;
-        Serial.printf("Saved %u bytes to %s\n", (unsigned)received, AUDIO);
-        break;
-    case UPLOAD_FILE_ABORTED:
-        failUpload("Upload aborted");
-        break;
+      failUpload("Recording exceeds five-second WAV limit");
+      break;
     }
+    if (incoming.write(u.buf, u.currentSize) != u.currentSize)
+    {
+      failUpload("Flash write failed");
+      break;
+    }
+    received += u.currentSize;
+    break;
+  case UPLOAD_FILE_END:
+    if (!incoming)
+      break;
+    incoming.close();
+    // The browser writes a canonical 44-byte PCM WAV header.
+    {
+      File check = LittleFS.open(TEMP, "r");
+      uint8_t header[44];
+      bool valid = check && received >= 46 && check.size() == received &&
+                   check.read(header, sizeof(header)) == sizeof(header) &&
+                   memcmp(header, "RIFF", 4) == 0 && memcmp(header + 8, "WAVE", 4) == 0 &&
+                   memcmp(header + 36, "data", 4) == 0;
+      if (check)
+        check.close();
+      if (!valid)
+      {
+        failUpload("Invalid WAV file");
+        break;
+      }
+    }
+    if (!LittleFS.rename(TEMP, AUDIO))
+    {
+      failUpload("Could not save recording");
+      break;
+    }
+    uploadOK = true;
+    Serial.printf("Saved %u bytes to %s\n", (unsigned)received, AUDIO);
+    break;
+  case UPLOAD_FILE_ABORTED:
+    failUpload("Upload aborted");
+    break;
+  }
+}
+
+// Pressing again mid-sound starts it over.
+void playSound()
+{
+  M5.Speaker.stop(); // before overwriting the buffer the player is reading
+  File file = LittleFS.open(AUDIO, "r");
+  if (!file)
+  {
+    Serial.println("No recording to play");
+    return;
+  }
+  size_t len = file.read(sound, MAX_BYTES);
+  file.close();
+  if (!M5.Speaker.playWav(sound, len))
+    Serial.println("Could not play recording");
 }
 
 void setup()
 {
-    Serial.begin(115200);
-    // Proof of concept: formats the filesystem if mounting fails.
-    if (!LittleFS.begin(true))
-    {
-        Serial.println("LittleFS mount failed");
-        return;
-    }
-    LittleFS.remove(TEMP);
-    Serial.printf("LittleFS: %u bytes free\n", (unsigned)(LittleFS.totalBytes() - LittleFS.usedBytes()));
-    startWifi();
-    server.on("/finish", HTTP_POST, handleFinish);
-    server.on("/", HTTP_GET, []()
-              { server.send_P(200, "text/html", PAGE); });
-    server.on("/upload", HTTP_POST, []()
-              {
+  Serial.begin(115200);
+  auto cfg = M5.config();
+  cfg.fallback_board = m5::board_t::board_M5AtomVoiceS3R; // only used if auto-detect fails
+  M5.begin(cfg);
+  Serial.printf("Board id: %d (VoiceS3R = %d)\n", (int)M5.getBoard(), (int)m5::board_t::board_M5AtomVoiceS3R);
+  M5.Speaker.setVolume(VOLUME);
+  sound = (uint8_t *)ps_malloc(MAX_BYTES);
+  if (!sound)
+    Serial.println("PSRAM allocation failed; playback disabled");
+  // Proof of concept: formats the filesystem if mounting fails.
+  if (!LittleFS.begin(true))
+  {
+    Serial.println("LittleFS mount failed");
+    return;
+  }
+  LittleFS.remove(TEMP);
+  Serial.printf("LittleFS: %u bytes free\n", (unsigned)(LittleFS.totalBytes() - LittleFS.usedBytes()));
+  startWifi();
+  server.on("/finish", HTTP_POST, handleFinish);
+  server.on("/", HTTP_GET, []()
+            { server.send_P(200, "text/html", PAGE); });
+  server.on("/upload", HTTP_POST, []()
+            {
         if (uploadOK) {
             saveName(server.arg("name"));
             server.send(200, "text/plain", "Saved " + String(received) + " bytes on ESP32.");
         }
         else server.send(400, "text/plain", uploadError.length() ? uploadError : "No audio received");
         uploadOK = false; }, handleUploadChunk);
-    server.on("/name", HTTP_GET, []()
-              {
+  server.on("/name", HTTP_GET, []()
+            {
         File file = LittleFS.open(NAME_FILE, "r");
         if (!file) { server.send(404, "text/plain", "No name"); return; }
         server.streamFile(file, "text/plain; charset=utf-8");
         file.close(); });
-    server.on("/audio", HTTP_GET, []()
-              {
+  server.on("/audio", HTTP_GET, []()
+            {
         File file = LittleFS.open(AUDIO, "r");
         if (!file) { server.send(404, "text/plain", "No recording"); return; }
         server.sendHeader("Cache-Control", "no-store");
         server.streamFile(file, "audio/wav");
         file.close(); });
-    server.onNotFound(handleNotFound);
-    server.begin();
+  server.onNotFound(handleNotFound);
+  server.begin();
 }
 
 void loop()
 {
-    dns.processNextRequest();
-    server.handleClient();
-    if (wifiOffAt && (int32_t)(millis() - wifiOffAt) >= 0)
-    {
-        wifiOffAt = 0;
-        stopWifi();
-        wifiBackAt = millis() + WIFI_PAUSE_MS;
-    }
-    if (wifiBackAt && (int32_t)(millis() - wifiBackAt) >= 0)
-    {
-        wifiBackAt = 0;
-        startWifi();
-    }
-    delay(2);
+  M5.update(); // reads and debounces the button
+  if (M5.BtnA.wasPressed() && sound)
+    playSound();
+  dns.processNextRequest();
+  server.handleClient();
+  if (wifiOffAt && (int32_t)(millis() - wifiOffAt) >= 0)
+  {
+    wifiOffAt = 0;
+    stopWifi();
+    wifiBackAt = millis() + WIFI_PAUSE_MS;
+  }
+  if (wifiBackAt && (int32_t)(millis() - wifiBackAt) >= 0)
+  {
+    wifiBackAt = 0;
+    startWifi();
+  }
+  delay(2);
 }
